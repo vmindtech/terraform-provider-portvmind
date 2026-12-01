@@ -210,6 +210,9 @@ type CreateClusterRequest struct {
 	MasterInstanceFlavorUUID string   `json:"masterInstanceFlavorUUID"`
 	WorkerDiskSizeGB         int      `json:"workerDiskSizeGB"`
 	AllowedCIDRS             []string `json:"allowedCIDRs"`
+	// KubeconfigPublicKey is an age public key ("age1..."). When set, VKE keeps every kubeconfig of the
+	// cluster encrypted to it and cannot read them itself. Left out of the request when empty.
+	KubeconfigPublicKey string `json:"kubeconfigPublicKey,omitempty"`
 }
 
 // CreateClusterResponse is the create-cluster API response payload.
@@ -217,6 +220,9 @@ type CreateClusterResponse struct {
 	ClusterUUID   string `json:"cluster_uuid"`
 	ClusterName   string `json:"cluster_name"`
 	ClusterStatus string `json:"cluster_status"`
+	// KubeconfigPublicKey is the key VKE stored for the cluster. It is empty when VKE stored none, which
+	// is also what a VKE release that does not know the request field answers.
+	KubeconfigPublicKey string `json:"kubeconfig_public_key"`
 }
 
 // CreateNodeGroupRequest is the POST /cluster/:id/nodegroups body.
@@ -310,33 +316,66 @@ func (c *VKEClient) DestroyCluster(ctx context.Context, clusterID string) error 
 	return err
 }
 
-// GetKubeYAML GET /kubeconfig/:cluster_id — raw kubeconfig YAML text.
-func (c *VKEClient) GetKubeYAML(ctx context.Context, clusterID string) (string, error) {
+// KubeconfigEncryptionAge is Kubeconfig.Encryption for a kubeconfig that VKE serves as an age file.
+const KubeconfigEncryptionAge = "age"
+
+// ageArmorHeader is the first line of every armored age file.
+const ageArmorHeader = "-----BEGIN AGE ENCRYPTED FILE-----"
+
+// Kubeconfig is what GET /kubeconfig/:cluster_id returns.
+type Kubeconfig struct {
+	// Content is the kubeconfig YAML or, for a cluster created with a kubeconfig public key, an armored
+	// age file that only the holder of the matching age identity can decrypt.
+	Content string
+	// Encryption is KubeconfigEncryptionAge when Content is such a file, and empty when Content is the
+	// kubeconfig itself.
+	Encryption string
+}
+
+// KubeconfigEncryptionOf says how a kubeconfig as VKE serves it is encrypted, from the content alone.
+func KubeconfigEncryptionOf(content string) string {
+	if strings.HasPrefix(strings.TrimSpace(content), ageArmorHeader) {
+		return KubeconfigEncryptionAge
+	}
+	return ""
+}
+
+// GetKubeconfig GET /kubeconfig/:cluster_id. The body is the kubeconfig YAML, or an age file when the
+// cluster has a kubeconfig public key.
+func (c *VKEClient) GetKubeconfig(ctx context.Context, clusterID string) (*Kubeconfig, error) {
 	reqURL := c.joinPath("kubeconfig", clusterID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	token, err := c.authHeader(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("X-Auth-Token", token)
-	req.Header.Set("Accept", "application/x-yaml, */*")
+	req.Header.Set("Accept", "application/x-yaml, application/octet-stream, */*")
 	req.Header.Set("User-Agent", "terraform-provider-portvmind (+https://github.com/vmindtech/terraform-provider-portvmind)")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	b, err := readBody(resp)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", statusErr(resp.StatusCode, strings.TrimSpace(string(b)))
+		return nil, statusErr(resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	return string(b), nil
+
+	out := &Kubeconfig{Content: string(b)}
+	// VKE names the encryption in a header, and the file says so itself.
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("X-Kubeconfig-Encryption")), KubeconfigEncryptionAge) {
+		out.Encryption = KubeconfigEncryptionAge
+	} else {
+		out.Encryption = KubeconfigEncryptionOf(out.Content)
+	}
+	return out, nil
 }
 
 // ListNodeGroups GET /cluster/:cluster_id/nodegroups

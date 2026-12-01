@@ -32,6 +32,10 @@ resource "portvmind_vke_cluster" "main" {
   master_instance_flavor_uuid = "<master_flavor_uuid>"
   worker_disk_size_gb         = 50
   allowed_cidrs               = ["0.0.0.0/0"]
+
+  # Optional: encrypt the kubeconfig to your age public key (printed by `age-keygen -o identity.txt`).
+  # The kubeconfig attribute is then an age file; decrypt it with `age -d -i identity.txt`.
+  # kubeconfig_public_key = "age1..."
 }
 ```
 
@@ -56,10 +60,12 @@ resource "portvmind_vke_cluster" "main" {
 
 - `create_timeout_minutes` (Number) Timeout in minutes waiting for Active status. Default 60.
 - `delete_timeout_minutes` (Number) Timeout in minutes waiting for delete to complete. Default 30.
+- `kubeconfig_public_key` (String) age public key ("age1...", as printed by age-keygen) that the cluster's kubeconfig is encrypted to. When set, the cloud keeps the kubeconfig only in encrypted form and cannot read it: the kubeconfig attribute is then an armored age file, decrypted with the matching age identity (age -d -i identity.txt). Never set the secret key (AGE-SECRET-KEY-...) here. A cloud may require this argument. Changing it replaces the cluster.
 - `project_id` (String) PortvMind Cloud project ID. If omitted, the provider project_id is used when set; otherwise set this explicitly.
 
 ### Read-Only
 
 - `id` (String) Cluster UUID.
-- `kubeconfig` (String, Sensitive) Kubeconfig YAML after the cluster becomes Active.
+- `kubeconfig` (String, Sensitive) Kubeconfig after the cluster becomes Active: the kubeconfig YAML, or an armored age file when the cluster has a kubeconfig_public_key. See kubeconfig_encryption.
+- `kubeconfig_encryption` (String) How the kubeconfig attribute is encrypted: "age" when it is an age file encrypted to kubeconfig_public_key, empty when it is the kubeconfig YAML itself.
 - `status` (String) Cluster status (e.g. Active).

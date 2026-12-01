@@ -17,4 +17,8 @@ resource "portvmind_vke_cluster" "main" {
   master_instance_flavor_uuid = "<master_flavor_uuid>"
   worker_disk_size_gb         = 50
   allowed_cidrs               = ["0.0.0.0/0"]
+
+  # Optional: encrypt the kubeconfig to your age public key (printed by `age-keygen -o identity.txt`).
+  # The kubeconfig attribute is then an age file; decrypt it with `age -d -i identity.txt`.
+  # kubeconfig_public_key = "age1..."
 }

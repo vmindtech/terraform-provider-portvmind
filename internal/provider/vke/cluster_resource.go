@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ var (
 	_ resource.Resource                 = &clusterResource{}
 	_ resource.ResourceWithModifyPlan   = &clusterResource{}
 )
+
+var _ resource.ResourceWithValidateConfig = &clusterResource{}
 
 type clusterResource struct {
 	client *client.VKEClient
@@ -134,10 +137,26 @@ func (r *clusterResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Description: "Cluster status (e.g. Active).",
 				Computed:    true,
 			},
+			"kubeconfig_public_key": schema.StringAttribute{
+				Description: "age public key (\"age1...\", as printed by age-keygen) that the cluster's kubeconfig is encrypted to. " +
+					"When set, the cloud keeps the kubeconfig only in encrypted form and cannot read it: the kubeconfig attribute " +
+					"is then an armored age file, decrypted with the matching age identity (age -d -i identity.txt). " +
+					"Never set the secret key (AGE-SECRET-KEY-...) here. A cloud may require this argument. Changing it replaces the cluster.",
+				Optional: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
 			"kubeconfig": schema.StringAttribute{
-				Description: "Kubeconfig YAML after the cluster becomes Active.",
-				Computed:    true,
-				Sensitive:   true,
+				Description: "Kubeconfig after the cluster becomes Active: the kubeconfig YAML, or an armored age file " +
+					"when the cluster has a kubeconfig_public_key. See kubeconfig_encryption.",
+				Computed:  true,
+				Sensitive: true,
+			},
+			"kubeconfig_encryption": schema.StringAttribute{
+				Description: "How the kubeconfig attribute is encrypted: \"age\" when it is an age file encrypted to " +
+					"kubeconfig_public_key, empty when it is the kubeconfig YAML itself.",
+				Computed: true,
 			},
 			"create_timeout_minutes": schema.Int64Attribute{
 				Description: "Timeout in minutes waiting for Active status. Default 60.",
@@ -161,6 +180,60 @@ func (r *clusterResource) Configure(_ context.Context, req resource.ConfigureReq
 		return
 	}
 	r.client = c
+}
+
+// ValidateConfig refuses a kubeconfig_public_key that is not one before anything is planned or sent. The
+// value a user is most likely to paste by mistake is the secret key from the same file.
+func (r *clusterResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var key types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("kubeconfig_public_key"), &key)...)
+	if resp.Diagnostics.HasError() || key.IsNull() || key.IsUnknown() {
+		return
+	}
+	if problem := kubeconfigPublicKeyProblem(key.ValueString()); problem != "" {
+		resp.Diagnostics.AddAttributeError(path.Root("kubeconfig_public_key"), "Invalid kubeconfig public key", problem)
+	}
+}
+
+// agePublicKeyPattern is the shape of an age recipient: the "age1" prefix and Bech32 characters. VKE
+// checks the key itself; this is only to catch a wrong value early.
+var agePublicKeyPattern = regexp.MustCompile(`^age1[0-9a-z]+$`)
+
+// kubeconfigPublicKeyProblem says why value cannot be a kubeconfig public key, or nothing when it can.
+// The value is never repeated in the message: it may be a secret.
+func kubeconfigPublicKeyProblem(value string) string {
+	key := strings.TrimSpace(value)
+	switch {
+	case key == "":
+		return "kubeconfig_public_key is empty. Leave the argument out, or set it to null, to create a cluster without one."
+	case strings.HasPrefix(strings.ToUpper(key), "AGE-SECRET-KEY-"):
+		return "This is an age secret key. Set the public key, which starts with \"age1\"; the secret key has to stay with you."
+	case len(key) < 62 || len(key) > 4096 || !agePublicKeyPattern.MatchString(key):
+		return "Not an age public key. Expected the value that starts with \"age1\", as printed by age-keygen."
+	}
+	return ""
+}
+
+// kubeconfigPublicKeyStored tells whether VKE stored the key that was sent. A VKE release that does not
+// know the argument ignores it and answers without one.
+func kubeconfigPublicKeyStored(sent, stored string) bool {
+	return strings.TrimSpace(stored) == strings.TrimSpace(sent)
+}
+
+// setKubeconfig records a kubeconfig as VKE served it, together with how it is encrypted.
+func (m *clusterResourceModel) setKubeconfig(k *client.Kubeconfig) {
+	m.Kubeconfig = types.StringValue(k.Content)
+	m.KubeconfigEncryption = types.StringValue(k.Encryption)
+}
+
+// keepKubeconfig makes both kubeconfig attributes known from what the state already holds, for the case
+// that the kubeconfig cannot be read again now.
+func (m *clusterResourceModel) keepKubeconfig(prior clusterResourceModel) {
+	m.Kubeconfig = prior.Kubeconfig
+	if m.Kubeconfig.IsUnknown() {
+		m.Kubeconfig = types.StringNull()
+	}
+	m.KubeconfigEncryption = types.StringValue(client.KubeconfigEncryptionOf(m.Kubeconfig.ValueString()))
 }
 
 func (r *clusterResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -229,11 +302,27 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 		MasterInstanceFlavorUUID: plan.MasterInstanceFlavorUUID.ValueString(),
 		WorkerDiskSizeGB:         int(plan.WorkerDiskSizeGB.ValueInt64()),
 		AllowedCIDRS:             cidrs,
+		KubeconfigPublicKey:      strings.TrimSpace(plan.KubeconfigPublicKey.ValueString()),
 	}
 
 	out, err := r.client.CreateCluster(ctx, apiReq)
 	if err != nil {
 		resp.Diagnostics.AddError("Could not create cluster", err.Error())
+		return
+	}
+
+	if apiReq.KubeconfigPublicKey != "" && !kubeconfigPublicKeyStored(apiReq.KubeconfigPublicKey, out.KubeconfigPublicKey) {
+		// The cluster exists, but its kubeconfig would be readable by the cloud although the configuration
+		// asks for the opposite. Keeping it would mislead, so it is deleted and the apply fails.
+		detail := "The cloud created the cluster without storing kubeconfig_public_key, so its kubeconfig would not be encrypted. " +
+			"This VKE release does not support the argument."
+		if err := r.client.DestroyCluster(ctx, out.ClusterUUID); err != nil {
+			resp.Diagnostics.AddError("Cluster created without the kubeconfig public key",
+				fmt.Sprintf("%s Deleting cluster %s failed, delete it yourself: %s", detail, out.ClusterUUID, err))
+			return
+		}
+		resp.Diagnostics.AddError("Cluster created without the kubeconfig public key",
+			fmt.Sprintf("%s Cluster %s is being deleted.", detail, out.ClusterUUID))
 		return
 	}
 
@@ -252,12 +341,12 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	}
 	plan.Status = types.StringValue(st.ClusterStatus)
 
-	kube, err := r.client.GetKubeYAML(ctx, out.ClusterUUID)
+	kube, err := r.client.GetKubeconfig(ctx, out.ClusterUUID)
 	if err != nil {
 		resp.Diagnostics.AddError("Could not fetch kubeconfig", err.Error())
 		return
 	}
-	plan.Kubeconfig = types.StringValue(kube)
+	plan.setKubeconfig(kube)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -285,10 +374,12 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		state.ProjectID = types.StringValue(st.ClusterProjectUUID)
 	}
 
+	// A state written by a release without kubeconfig_encryption has none yet.
+	state.keepKubeconfig(state)
 	if strings.EqualFold(st.ClusterStatus, client.ClusterStatusActive) {
-		kube, err := r.client.GetKubeYAML(ctx, state.ID.ValueString())
+		kube, err := r.client.GetKubeconfig(ctx, state.ID.ValueString())
 		if err == nil {
-			state.Kubeconfig = types.StringValue(kube)
+			state.setKubeconfig(kube)
 		}
 	}
 
@@ -341,10 +432,12 @@ func (r *clusterResource) Update(ctx context.Context, req resource.UpdateRequest
 	}
 	plan.Status = types.StringValue(st.ClusterStatus)
 
+	// Both kubeconfig attributes have to be known after apply, also when the kubeconfig cannot be read now.
+	plan.keepKubeconfig(state)
 	if strings.EqualFold(st.ClusterStatus, client.ClusterStatusActive) {
-		kube, err := r.client.GetKubeYAML(ctx, plan.ID.ValueString())
+		kube, err := r.client.GetKubeconfig(ctx, plan.ID.ValueString())
 		if err == nil {
-			plan.Kubeconfig = types.StringValue(kube)
+			plan.setKubeconfig(kube)
 		}
 	}
 
@@ -511,7 +604,9 @@ type clusterResourceModel struct {
 	WorkerDiskSizeGB         types.Int64  `tfsdk:"worker_disk_size_gb"`
 	AllowedCIDRs             types.List   `tfsdk:"allowed_cidrs"`
 	Status                   types.String `tfsdk:"status"`
+	KubeconfigPublicKey      types.String `tfsdk:"kubeconfig_public_key"`
 	Kubeconfig               types.String `tfsdk:"kubeconfig"`
+	KubeconfigEncryption     types.String `tfsdk:"kubeconfig_encryption"`
 	CreateTimeoutMinutes     types.Int64  `tfsdk:"create_timeout_minutes"`
 	DeleteTimeoutMinutes     types.Int64  `tfsdk:"delete_timeout_minutes"`
 }
